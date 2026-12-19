@@ -1,0 +1,495 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+
+import '../core/errors.dart';
+import '../models/project_file.dart';
+import 'github_builder.dart';
+import 'http_transport.dart';
+
+/// مشروع على GitLab.
+class GitLabProject {
+  const GitLabProject({required this.id, required this.fullPath, required this.webUrl});
+
+  final int id;
+  final String fullPath;
+  final String webUrl;
+}
+
+/// نتيجة بناء على GitLab.
+class GitLabBuildResult {
+  const GitLabBuildResult({
+    required this.success,
+    this.jobId,
+    this.pipelineId,
+    this.pipelineUrl,
+    this.log = '',
+    this.infra = false,
+    this.message = '',
+  });
+
+  final bool success;
+  final int? jobId;
+  final int? pipelineId;
+  final String? pipelineUrl;
+
+  /// سجل الفشل المُلخَّص (للمُصلح الآلي).
+  final String log;
+
+  /// فشل بسبب الحساب/الحصة/المشغّل وليس بسبب الكود.
+  final bool infra;
+  final String message;
+}
+
+/// بنّاء احتياطي: يبني APK على GitLab CI عندما يتعطل GitHub.
+class GitLabBuilder {
+  GitLabBuilder({
+    required String token,
+    HttpTransport? transport,
+    CancelToken? cancel,
+    this.host = 'https://gitlab.com',
+  })  : _token = token.trim(),
+        _t = transport ?? HttpTransport(),
+        _cancel = cancel;
+
+  final String _token;
+  final HttpTransport _t;
+  final CancelToken? _cancel;
+  final String host;
+
+  Map<String, String> get _headers => {
+        'PRIVATE-TOKEN': _token,
+        'User-Agent': 'ai-app-factory',
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+
+  Uri _uri(String path, [Map<String, String>? query]) {
+    final base = Uri.parse('$host/api/v4$path');
+    return query == null ? base : base.replace(queryParameters: query);
+  }
+
+  Future<void> _wait(Duration d) async {
+    var left = d.inMilliseconds;
+    while (left > 0) {
+      _cancel?.check();
+      final step = left > 500 ? 500 : left;
+      await Future<void>.delayed(Duration(milliseconds: step));
+      left -= step;
+    }
+    _cancel?.check();
+  }
+
+  String _detail(http.Response res) {
+    try {
+      final d = jsonDecode(utf8.decode(res.bodyBytes));
+      if (d is Map) {
+        final m = d['message'] ?? d['error'] ?? d['error_description'];
+        if (m != null) return m is String ? m : jsonEncode(m);
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  ApiException _error(http.Response res, String action) {
+    final code = res.statusCode;
+    final detail = _detail(res);
+    String hint;
+    switch (code) {
+      case 401:
+        hint = 'توكن GitLab غير صالح أو منتهي';
+        break;
+      case 403:
+        hint = 'لا توجد صلاحية (يلزم توكن بصلاحية api) أو الحساب يحتاج توثيقاً';
+        break;
+      case 404:
+        hint = 'غير موجود';
+        break;
+      case 429:
+        hint = 'طلبات كثيرة، جرّب بعد قليل';
+        break;
+      default:
+        hint = 'خطأ من GitLab';
+    }
+    return ApiException(
+      '$action: $hint [$code]${detail.isEmpty ? '' : ' - $detail'}',
+      statusCode: code,
+      details: detail,
+    );
+  }
+
+  Future<dynamic> _call(
+    String method,
+    String path, {
+    Object? body,
+    Map<String, String>? query,
+    Set<int> ok = const {200, 201},
+    required String action,
+  }) async {
+    _cancel?.check();
+    final res = await _t.send(
+      method,
+      _uri(path, query),
+      headers: _headers,
+      body: body == null ? null : jsonEncode(body),
+    );
+    if (!ok.contains(res.statusCode)) throw _error(res, action);
+    if (res.bodyBytes.isEmpty) return <String, dynamic>{};
+    return jsonDecode(utf8.decode(res.bodyBytes));
+  }
+
+  // ---------------------------------------------------------------- الحساب
+
+  Future<String> currentUser() async {
+    final d = await _call('GET', '/user', action: 'التحقق من توكن GitLab');
+    final u = d is Map ? d['username'] : null;
+    if (u is! String) throw const FactoryException('تعذر قراءة حساب GitLab.');
+    return u;
+  }
+
+  // ---------------------------------------------------------------- المشروع
+
+  static String _slug(String name) {
+    final s = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9._-]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+    return s.isEmpty ? 'app' : s;
+  }
+
+  GitLabProject _projectFrom(Map d) => GitLabProject(
+        id: (d['id'] as num).toInt(),
+        fullPath: (d['path_with_namespace'] ?? d['name'] ?? '').toString(),
+        webUrl: (d['web_url'] ?? '').toString(),
+      );
+
+  /// ينشئ مشروعاً خاصاً (وإن كان الاسم مأخوذاً يضيف لاحقة).
+  Future<GitLabProject> createProject(String name) async {
+    final base = _slug(name);
+    for (var i = 0; i < 4; i++) {
+      final slug = i == 0 ? base : '$base-${DateTime.now().millisecondsSinceEpoch % 100000}';
+      _cancel?.check();
+      final res = await _t.send(
+        'POST',
+        _uri('/projects'),
+        headers: _headers,
+        body: jsonEncode({
+          'name': slug,
+          'path': slug,
+          'visibility': 'private',
+          'initialize_with_readme': false,
+          'description': 'Generated by AI App Factory',
+        }),
+      );
+      if (res.statusCode == 201 || res.statusCode == 200) {
+        final d = jsonDecode(utf8.decode(res.bodyBytes));
+        return _projectFrom(d as Map);
+      }
+      final detail = _detail(res).toLowerCase();
+      if (res.statusCode == 400 && (detail.contains('taken') || detail.contains('already'))) continue;
+      throw _error(res, 'إنشاء مشروع GitLab');
+    }
+    throw const FactoryException('تعذر إنشاء مشروع GitLab باسم فريد.');
+  }
+
+  /// يجلب مشروعاً موجوداً بمساره (مثل user/repo أو رابطه الكامل). يُستخدم مع مستودع Codemagic الثابت.
+  Future<GitLabProject> projectByPath(String raw) async {
+    var path = raw.trim();
+    path = path.replaceAll(RegExp(r'^https?://[^/]+/'), '').replaceAll(RegExp(r'\.git$'), '').replaceAll(RegExp(r'/+$'), '');
+    if (path.isEmpty) throw const FactoryException('أدخل مسار مستودع GitLab لبناء Codemagic (مثل: user/repo).');
+    final d = await _call('GET', '/projects/${Uri.encodeComponent(path)}', action: 'فتح مستودع GitLab «$path»');
+    if (d is! Map) throw const FactoryException('تعذر قراءة مستودع GitLab.');
+    return _projectFrom(d);
+  }
+
+  Future<Set<String>> _existingPaths(GitLabProject p) async {
+    final out = <String>{};
+    for (var page = 1; page <= 60; page++) {
+      final res = await _t.send(
+        'GET',
+        _uri('/projects/${p.id}/repository/tree', {
+          'recursive': 'true',
+          'per_page': '100',
+          'page': '$page',
+          'ref': 'main',
+        }),
+        headers: _headers,
+      );
+      if (res.statusCode == 404) break;
+      if (res.statusCode != 200) throw _error(res, 'قراءة ملفات GitLab');
+      final d = jsonDecode(utf8.decode(res.bodyBytes));
+      if (d is! List || d.isEmpty) break;
+      for (final e in d) {
+        if (e is Map && e['type'] == 'blob') out.add(e['path'].toString());
+      }
+      if (d.length < 100) break;
+    }
+    return out;
+  }
+
+  /// يرفع المشروع كاملاً على فرع main (ينشئ/يحدّث/يحذف) على دفعات.
+  Future<void> pushFiles(
+    GitLabProject p,
+    List<ProjectFile> files,
+    String message, {
+    void Function(int done, int total)? onProgress,
+    bool skipCi = true,
+  }) async {
+    final existing = await _existingPaths(p);
+    final wanted = {for (final f in files) f.path};
+    final actions = <Map<String, dynamic>>[];
+    // لا يجوز تكرار المسار نفسه في الإيداع الواحد (آخر نسخة هي المعتمدة).
+    final unique = <String, ProjectFile>{for (final f in files) f.path: f};
+    for (final f in unique.values) {
+      actions.add({
+        'action': existing.contains(f.path) ? 'update' : 'create',
+        'file_path': f.path,
+        'content': base64Encode(f.bytes),
+        'encoding': 'base64',
+      });
+    }
+    for (final e in existing) {
+      if (!wanted.contains(e)) actions.add({'action': 'delete', 'file_path': e});
+    }
+    // دفعات: لا نتجاوز ~3 ميغا و50 ملفاً في الطلب الواحد.
+    final chunks = <List<Map<String, dynamic>>>[];
+    var cur = <Map<String, dynamic>>[];
+    var size = 0;
+    for (final a in actions) {
+      final n = (a['content'] as String?)?.length ?? 0;
+      if (cur.isNotEmpty && (size + n > 3 * 1024 * 1024 || cur.length >= 50)) {
+        chunks.add(cur);
+        cur = [];
+        size = 0;
+      }
+      cur.add(a);
+      size += n;
+    }
+    if (cur.isNotEmpty) chunks.add(cur);
+
+    var done = 0;
+    for (final chunk in chunks) {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final res = await _t.send(
+          'POST',
+          _uri('/projects/${p.id}/repository/commits'),
+          headers: _headers,
+          body: jsonEncode({
+            'branch': 'main',
+            'commit_message': skipCi ? '$message [ci skip]' : message,
+            'actions': chunk,
+          }),
+          timeout: const Duration(seconds: 120),
+        );
+        if (res.statusCode == 201) break;
+        final d = _detail(res).toLowerCase();
+        if (res.statusCode == 400 && d.contains('empty')) break;
+        // قائمة الملفات الموجودة قد تكون ناقصة: نصحّح نوع العملية ونعيد المحاولة.
+        if (res.statusCode == 400 && d.contains('already exists') && attempt < 2) {
+          for (final a in chunk) {
+            if (a['action'] == 'create') a['action'] = 'update';
+          }
+          continue;
+        }
+        if (res.statusCode == 400 && (d.contains("doesn't exist") || d.contains('does not exist')) && attempt < 2) {
+          for (final a in chunk) {
+            if (a['action'] == 'update') a['action'] = 'create';
+            if (a['action'] == 'delete') a['action'] = 'noop';
+          }
+          chunk.removeWhere((a) => a['action'] == 'noop');
+          if (chunk.isEmpty) break;
+          continue;
+        }
+        throw _error(res, 'رفع الملفات إلى GitLab');
+      }
+      done += chunk.length;
+      onProgress?.call(done, actions.length);
+    }
+  }
+
+  // ---------------------------------------------------------------- البناء
+
+  static const Set<String> _infraReasons = {
+    'user_not_verified',
+    'ci_quota_exceeded',
+    'no_matching_runners',
+    'runner_unsupported',
+    'runner_system_failure',
+    'stuck_or_timeout_failure',
+    'scheduler_failure',
+    'api_failure',
+    'data_integrity_failure',
+    'forward_deployment_failure',
+    'protected_environment_failure',
+    'insufficient_bridge_permissions',
+  };
+
+  static String _reasonText(String reason) {
+    switch (reason) {
+      case 'user_not_verified':
+        return 'حساب GitLab يحتاج توثيقاً (رقم هاتف/بطاقة) قبل تشغيل البناء. وثّقه من Settings ← Verification ثم أعد المحاولة.';
+      case 'ci_quota_exceeded':
+        return 'انتهت دقائق GitLab المجانية لهذا الشهر (400 دقيقة). ستتجدد أول الشهر القادم.';
+      case 'no_matching_runners':
+      case 'runner_unsupported':
+      case 'stuck_or_timeout_failure':
+        return 'لا يوجد مشغّل (Runner) متاح على GitLab الآن. جرّب بعد قليل.';
+      case 'runner_system_failure':
+        return 'مشغّل GitLab تعطّل أثناء البناء (مشكلة عند GitLab وليست في الكود).';
+      default:
+        return 'تعذر تشغيل البناء على GitLab ($reason).';
+    }
+  }
+
+  static String _clean(String raw) => raw
+      .replaceAll(RegExp(r'\x1B\[[0-9;?]*[A-Za-z]'), '')
+      .replaceAll(RegExp(r'section_(start|end):\d+:[A-Za-z0-9_\-\.]+'), '')
+      .replaceAll('\r', '\n');
+
+  Future<String> _trace(GitLabProject p, int jobId) async {
+    try {
+      final res = await _t.send('GET', _uri('/projects/${p.id}/jobs/$jobId/trace'), headers: _headers);
+      if (res.statusCode == 200) return _clean(utf8.decode(res.bodyBytes, allowMalformed: true));
+    } catch (_) {}
+    return '';
+  }
+
+  /// يشغّل بايبلاين على main وينتظر نهايته.
+  Future<GitLabBuildResult> buildAndWait(
+    GitLabProject p, {
+    void Function(String status, int elapsedSec)? onStatus,
+    Duration timeout = const Duration(minutes: 55),
+    Duration stuckAfter = const Duration(minutes: 12),
+  }) async {
+    Map? pipe;
+    for (var i = 0; i < 4; i++) {
+      final res = await _t.send(
+        'POST',
+        _uri('/projects/${p.id}/pipeline'),
+        headers: _headers,
+        body: jsonEncode({'ref': 'main'}),
+      );
+      if (res.statusCode == 201 || res.statusCode == 200) {
+        pipe = jsonDecode(utf8.decode(res.bodyBytes)) as Map;
+        break;
+      }
+      final d = _detail(res);
+      if (res.statusCode == 400 && d.toLowerCase().contains('reference')) {
+        await _wait(const Duration(seconds: 3));
+        continue;
+      }
+      if (res.statusCode == 400 || res.statusCode == 403) {
+        final low = d.toLowerCase();
+        final infra = low.contains('verif') || low.contains('quota') || low.contains('permission') || res.statusCode == 403;
+        return GitLabBuildResult(
+          success: false,
+          infra: infra,
+          message: infra
+              ? 'GitLab رفض تشغيل البناء: ${d.isEmpty ? res.statusCode : d}. غالباً الحساب يحتاج توثيقاً أو التوكن ينقصه صلاحية api.'
+              : 'GitLab رفض إعداد البناء: $d',
+          log: d,
+        );
+      }
+      throw _error(res, 'تشغيل البناء على GitLab');
+    }
+    if (pipe == null) {
+      return const GitLabBuildResult(success: false, infra: true, message: 'تعذر بدء البناء على GitLab (المرجع main غير جاهز).');
+    }
+    final pid = (pipe['id'] as num).toInt();
+    final url = pipe['web_url']?.toString();
+    final started = DateTime.now();
+    var lastStatus = '';
+    while (true) {
+      await _wait(const Duration(seconds: 10));
+      final elapsed = DateTime.now().difference(started);
+      final d = await _call('GET', '/projects/${p.id}/pipelines/$pid', action: 'قراءة حالة GitLab');
+      final status = (d is Map ? d['status'] : '').toString();
+      if (status != lastStatus) lastStatus = status;
+      onStatus?.call(status, elapsed.inSeconds);
+
+      if (status == 'success') {
+        final jobs = await _jobs(p, pid);
+        final job = jobs.firstWhere((j) => j['status'] == 'success', orElse: () => <String, dynamic>{});
+        final jid = job['id'] is num ? (job['id'] as num).toInt() : null;
+        return GitLabBuildResult(success: true, jobId: jid, pipelineId: pid, pipelineUrl: url);
+      }
+      if (status == 'failed' || status == 'canceled' || status == 'skipped') {
+        final jobs = await _jobs(p, pid);
+        final bad = jobs.firstWhere((j) => j['status'] == 'failed', orElse: () => <String, dynamic>{});
+        final reason = (bad['failure_reason'] ?? '').toString();
+        final jid = bad['id'] is num ? (bad['id'] as num).toInt() : null;
+        if (reason.isNotEmpty && _infraReasons.contains(reason)) {
+          return GitLabBuildResult(
+            success: false,
+            infra: true,
+            jobId: jid,
+            pipelineId: pid,
+            pipelineUrl: url,
+            message: _reasonText(reason),
+            log: 'JOB NOT STARTED: ${_reasonText(reason)}',
+          );
+        }
+        if (jid == null) {
+          final yml = d is Map ? d['yaml_errors']?.toString() ?? '' : '';
+          return GitLabBuildResult(
+            success: false,
+            infra: yml.isEmpty,
+            pipelineId: pid,
+            pipelineUrl: url,
+            message: yml.isEmpty ? 'البايبلاين توقف بلا مهام ($status).' : 'خطأ في ملف .gitlab-ci.yml: $yml',
+            log: yml.isEmpty ? '' : 'YAML ERROR: $yml',
+          );
+        }
+        final trace = await _trace(p, jid);
+        return GitLabBuildResult(
+          success: false,
+          jobId: jid,
+          pipelineId: pid,
+          pipelineUrl: url,
+          message: 'فشل البناء على GitLab.',
+          log: GitHubBuilder.condenseLog(trace.isEmpty ? 'Job failed: $reason' : trace),
+        );
+      }
+      if ((status == 'pending' || status == 'created' || status == 'waiting_for_resource' || status == 'preparing') &&
+          elapsed > stuckAfter) {
+        return GitLabBuildResult(
+          success: false,
+          infra: true,
+          pipelineId: pid,
+          pipelineUrl: url,
+          message: 'البناء ما بدأش على GitLab بعد ${stuckAfter.inMinutes} دقيقة (لا مشغّل متاح أو الحساب غير موثّق أو انتهت الحصة).',
+          log: 'JOB NOT STARTED: GitLab pipeline stayed $status for ${stuckAfter.inMinutes} min',
+        );
+      }
+      if (elapsed > timeout) {
+        return GitLabBuildResult(
+          success: false,
+          pipelineId: pid,
+          pipelineUrl: url,
+          message: 'تجاوز البناء المهلة (${timeout.inMinutes} دقيقة).',
+          log: 'Build timed out after ${timeout.inMinutes} minutes',
+        );
+      }
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _jobs(GitLabProject p, int pipelineId) async {
+    try {
+      final d = await _call('GET', '/projects/${p.id}/pipelines/$pipelineId/jobs',
+          query: {'per_page': '50'}, action: 'قراءة مهام GitLab');
+      if (d is List) return [for (final e in d) if (e is Map) Map<String, dynamic>.from(e)];
+    } catch (_) {}
+    return const [];
+  }
+
+  /// ملف ZIP الناتج (فيه الـ APK) — يمرَّر إلى FileExporter.extractApk.
+  Future<Uint8List> downloadArtifactZip(GitLabProject p, int jobId) async {
+    _cancel?.check();
+    final res = await _t.send(
+      'GET',
+      _uri('/projects/${p.id}/jobs/$jobId/artifacts'),
+      headers: _headers,
+      timeout: const Duration(minutes: 5),
+    );
+    if (res.statusCode != 200) throw _error(res, 'تنزيل APK من GitLab');
+    return res.bodyBytes;
+  }
+}

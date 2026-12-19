@@ -1,0 +1,52 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import 'core/app_theme.dart';
+import 'engineer/engineer_screen.dart';
+import 'providers/projects_controller.dart';
+import 'providers/settings_controller.dart';
+import 'engineer/engineer_settings_screen.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final settings = SettingsController();
+  await settings.load();
+  final projects = ProjectsController();
+  await projects.load();
+  runApp(EngineerApp(settings: settings, projects: projects));
+}
+
+class EngineerApp extends StatelessWidget {
+  const EngineerApp({super.key, required this.settings, required this.projects});
+
+  final SettingsController settings;
+  final ProjectsController projects;
+
+  @override
+  Widget build(BuildContext context) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<SettingsController>.value(value: settings),
+        ChangeNotifierProvider<ProjectsController>.value(value: projects),
+      ],
+      child: MaterialApp(
+        title: 'المهندس',
+        debugShowCheckedModeBanner: false,
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.dark(),
+        builder: (context, child) => Directionality(textDirection: TextDirection.rtl, child: child ?? const SizedBox.shrink()),
+        home: EngineerScreen(
+          extraActions: [
+            Builder(
+              builder: (ctx) => IconButton(
+                tooltip: 'الإعدادات',
+                icon: const Icon(Icons.settings_outlined),
+                onPressed: () => Navigator.of(ctx).push(MaterialPageRoute<void>(builder: (_) => const EngineerSettingsScreen())),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
